@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::Request;
+use axum::http::{Request, StatusCode};
 use dashmap::DashMap;
 use tower::ServiceExt;
 
@@ -657,6 +657,97 @@ async fn repeated_download_unresponsive_peer_returns_to_baseline() {
             "cycle {cycle}: file_download_map must not retain session for {file_id}"
         );
     }
+
+    server_handle.abort();
+    let _ = server_handle.await;
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket disconnect before FILE_DETAILS: download must fail promptly
+// ---------------------------------------------------------------------------
+
+/// Dropping the dedicated WebSocket before `FILE_DETAILS` arrives must wake the
+/// waiting HTTP handler and return an error immediately, rather than blocking
+/// for the full readiness timeout.
+#[tokio::test]
+async fn websocket_disconnect_before_details_fails_download_promptly() {
+    let db = setup_test_db().await;
+    let manager = fresh_manager(&db).await;
+    let _job_id = insert_regression_job(&db).await;
+
+    let file_list_map = Arc::new(DashMap::new());
+    // Readiness timeout is 5s; the disconnect must fail the request well before
+    // that.
+    let http_timeout = 5u64;
+    let app = build_test_app(
+        db.clone(),
+        Arc::clone(&manager),
+        Arc::clone(&file_list_map),
+        Some(http_timeout),
+    );
+    let (port, server_handle) = start_server(app).await;
+
+    let file_id = "ws-disconnect-before-details";
+    insert_regression_file_download(&db, file_id).await;
+
+    // WS task: connect to the dedicated session, let the server bind it, then
+    // drop the sink without sending FILE_DETAILS so the server observes EOF.
+    let ws_port = port;
+    let ws_manager = Arc::clone(&manager);
+    let ws_handle = tokio::spawn(async move {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let session_uuid: String = loop {
+            if let Some(cluster) = ws_manager.dedicated_download_clusters_concrete().first()
+                && let Some(uuid) = cluster.uuid()
+            {
+                break uuid.to_string();
+            }
+            assert!(
+                std::time::Instant::now() <= deadline,
+                "WS task timed out waiting for dedicated cluster to appear"
+            );
+            tokio::task::yield_now().await;
+        };
+
+        let (sink, _stream) = connect_ws(ws_port, &session_uuid).await;
+        // Give the server handler time to bind the session before the socket
+        // closes.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(sink);
+    });
+
+    let token = encode_test_jwt(&serde_json::json!({"userId": 1, "application": "testapp"}));
+    let app = build_test_app(
+        db.clone(),
+        Arc::clone(&manager),
+        Arc::clone(&file_list_map),
+        Some(http_timeout),
+    );
+    let resp = tokio::time::timeout(
+        Duration::from_secs(2),
+        app.oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/job/apiv1/file/?fileId={file_id}"))
+                .header("Authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("WS disconnect should fail the download without waiting for the readiness timeout")
+    .unwrap();
+    let _ = ws_handle.await;
+
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        "Download failed: WebSocket connection closed",
+        "HTTP handler should surface the WebSocket disconnect error"
+    );
 
     server_handle.abort();
     let _ = server_handle.await;

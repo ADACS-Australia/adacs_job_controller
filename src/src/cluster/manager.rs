@@ -32,6 +32,10 @@ type FileDownloadAdmissionContext = (
     Arc<Cluster>,
 );
 
+/// Error recorded on a dedicated download when its WebSocket closes before the
+/// transfer completes, so the waiting HTTP handler fails promptly.
+const ERR_DOWNLOAD_WEBSOCKET_CLOSED: &str = "Download failed: WebSocket connection closed";
+
 /// Constant-time string equality for comparing secrets (e.g. the LTK bearer
 /// credential). Accumulates the XOR of every byte over the shorter length,
 /// then folds the length difference into the result, so the time taken does
@@ -955,6 +959,25 @@ impl ClusterManagerTrait for ClusterManager {
                         .map(|entry| Arc::clone(entry.value()))
                     && session.state() == DownloadSessionState::Connected(conn_id)
                 {
+                    // The HTTP handler waits on `data_ready`/`data_notify` and
+                    // only inspects `error` after that wait returns. Mark an
+                    // incomplete transfer as errored before cleanup so a
+                    // dropped WebSocket fails the download promptly instead of
+                    // blocking until the readiness/chunk timeout. A peer close
+                    // after every byte arrived must not truncate a successful
+                    // download, so only incomplete transfers are marked.
+                    let transfer = session.transfer();
+                    let incomplete = !transfer.received_data.load(Ordering::Acquire)
+                        || transfer.received_bytes.load(Ordering::Acquire)
+                            < transfer.file_size.load(Ordering::Acquire);
+                    if incomplete {
+                        *transfer.error_details.lock().await =
+                            ERR_DOWNLOAD_WEBSOCKET_CLOSED.to_string();
+                        transfer.error.store(true, Ordering::Release);
+                        transfer.data_ready.store(true, Ordering::Release);
+                        transfer.data_notify.notify_one();
+                    }
+
                     let reason = if close {
                         DownloadShutdownReason::WebSocketError
                     } else {
