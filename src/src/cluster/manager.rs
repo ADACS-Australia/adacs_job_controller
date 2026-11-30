@@ -458,10 +458,11 @@ impl ClusterManager {
                 continue;
             }
 
-            // Exponential backoff: wait base_interval * 2^(attempt-1) before retrying
-            // First attempt (attempt == 0) is always allowed; retries back off exponentially
+            // Exponential backoff: wait base_interval * 2^(attempt-1) before retrying.
+            // First attempt (attempt == 0) is always allowed; retries back off exponentially.
+            // Manual clusters perform no connection attempt, so they rotate tokens every cycle.
             let attempt = self.reconnect_attempts.get(name).map_or(0, |r| *r);
-            if attempt > 0 {
+            if attempt > 0 && details.connection_type != CONNECTION_TYPE_MANUAL {
                 let backoff_secs = (*CLUSTER_MANAGER_CLUSTER_RECONNECT_SECONDS)
                     .saturating_mul(2u64.saturating_pow(attempt - 1));
                 if let Some(last_attempt) = self.last_reconnect_attempt.get(name) {
@@ -1300,30 +1301,30 @@ mod tests {
         let manager = ClusterManager::new(test_configs(), db.clone(), Arc::new(DashMap::new()));
 
         manager.reconnect_clusters().await;
-        let first_uuid = get_uuid_for_cluster(&db, CLUSTER_B).await.unwrap();
+        let first_uuid = get_uuid_for_cluster(&db, CLUSTER_A).await.unwrap();
         assert_eq!(
-            manager.reconnect_attempts.get(CLUSTER_B).map(|v| *v),
+            manager.reconnect_attempts.get(CLUSTER_A).map(|v| *v),
             Some(1)
         );
 
-        let first_attempt_time = *manager.last_reconnect_attempt.get(CLUSTER_B).unwrap();
+        let first_attempt_time = *manager.last_reconnect_attempt.get(CLUSTER_A).unwrap();
         manager.reconnect_clusters().await;
-        let second_uuid = get_uuid_for_cluster(&db, CLUSTER_B).await.unwrap();
+        let second_uuid = get_uuid_for_cluster(&db, CLUSTER_A).await.unwrap();
         assert_eq!(
             second_uuid, first_uuid,
             "backoff should skip immediate retry"
         );
         assert_eq!(
-            manager.reconnect_attempts.get(CLUSTER_B).map(|v| *v),
+            manager.reconnect_attempts.get(CLUSTER_A).map(|v| *v),
             Some(1)
         );
         assert_eq!(
-            *manager.last_reconnect_attempt.get(CLUSTER_B).unwrap(),
+            *manager.last_reconnect_attempt.get(CLUSTER_A).unwrap(),
             first_attempt_time
         );
 
         manager.last_reconnect_attempt.insert(
-            CLUSTER_B.to_string(),
+            CLUSTER_A.to_string(),
             std::time::Instant::now()
                 .checked_sub(std::time::Duration::from_secs(
                     *CLUSTER_MANAGER_CLUSTER_RECONNECT_SECONDS,
@@ -1331,18 +1332,18 @@ mod tests {
                 .unwrap(),
         );
         manager.reconnect_clusters().await;
-        let third_uuid = get_uuid_for_cluster(&db, CLUSTER_B).await.unwrap();
+        let third_uuid = get_uuid_for_cluster(&db, CLUSTER_A).await.unwrap();
         assert_ne!(
             third_uuid, second_uuid,
             "retry should proceed after first backoff window"
         );
         assert_eq!(
-            manager.reconnect_attempts.get(CLUSTER_B).map(|v| *v),
+            manager.reconnect_attempts.get(CLUSTER_A).map(|v| *v),
             Some(2)
         );
 
         manager.last_reconnect_attempt.insert(
-            CLUSTER_B.to_string(),
+            CLUSTER_A.to_string(),
             std::time::Instant::now()
                 .checked_sub(std::time::Duration::from_secs(
                     *CLUSTER_MANAGER_CLUSTER_RECONNECT_SECONDS,
@@ -1350,18 +1351,18 @@ mod tests {
                 .unwrap(),
         );
         manager.reconnect_clusters().await;
-        let fourth_uuid = get_uuid_for_cluster(&db, CLUSTER_B).await.unwrap();
+        let fourth_uuid = get_uuid_for_cluster(&db, CLUSTER_A).await.unwrap();
         assert_eq!(
             fourth_uuid, third_uuid,
             "second retry should require doubled backoff"
         );
         assert_eq!(
-            manager.reconnect_attempts.get(CLUSTER_B).map(|v| *v),
+            manager.reconnect_attempts.get(CLUSTER_A).map(|v| *v),
             Some(2)
         );
 
         manager.last_reconnect_attempt.insert(
-            CLUSTER_B.to_string(),
+            CLUSTER_A.to_string(),
             std::time::Instant::now()
                 .checked_sub(std::time::Duration::from_secs(
                     *CLUSTER_MANAGER_CLUSTER_RECONNECT_SECONDS * 2,
@@ -1369,14 +1370,31 @@ mod tests {
                 .unwrap(),
         );
         manager.reconnect_clusters().await;
-        let fifth_uuid = get_uuid_for_cluster(&db, CLUSTER_B).await.unwrap();
+        let fifth_uuid = get_uuid_for_cluster(&db, CLUSTER_A).await.unwrap();
         assert_ne!(
             fifth_uuid, fourth_uuid,
             "retry should proceed after doubled backoff window"
         );
         assert_eq!(
-            manager.reconnect_attempts.get(CLUSTER_B).map(|v| *v),
+            manager.reconnect_attempts.get(CLUSTER_A).map(|v| *v),
             Some(3)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_manual_cluster_rotates_token_every_reconnect_cycle() {
+        let db = make_db().await;
+        let manager = ClusterManager::new(test_configs(), db.clone(), Arc::new(DashMap::new()));
+
+        manager.reconnect_clusters().await;
+        let first_uuid = get_uuid_for_cluster(&db, CLUSTER_B).await.unwrap();
+
+        manager.reconnect_clusters().await;
+        let second_uuid = get_uuid_for_cluster(&db, CLUSTER_B).await.unwrap();
+
+        assert_ne!(
+            second_uuid, first_uuid,
+            "manual clusters should rotate tokens every reconnect cycle"
         );
     }
 
