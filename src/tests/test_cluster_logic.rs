@@ -22,7 +22,9 @@ use adacs_job_controller::protocol::message::Message;
 use adacs_job_controller::protocol::types::Priority;
 use sea_orm::ActiveModelTrait;
 use sea_orm::ActiveValue::Set;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter};
+use sea_orm::{
+    ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 // ---------------------------------------------------------------------------
@@ -1071,5 +1073,51 @@ async fn test_check_unsubmitted_jobs_skips_job_id_exceeding_u32_range() {
         submit_msgs.is_empty(),
         "Job id exceeding u32 range should be skipped, not resubmitted"
     );
+    cluster.stop();
+}
+
+/// Verifies that `check_unsubmitted_jobs` records a `Submitting` history transition
+/// when it resubmits a job whose newest history state is `Pending`.
+///
+/// # Setup
+/// A job with an old PENDING history row (as written when the cluster was offline)
+/// is inserted. The cluster is given a live WS sender and the scheduler is started.
+///
+/// # Act
+/// `cluster.check_unsubmitted_jobs().await` is called, then the channel is drained.
+///
+/// # Assert
+/// Exactly one `SUBMIT_JOB` is emitted and the newest history row is `Submitting`,
+/// so a subsequent cancel/delete sees the job as submitted and notifies the cluster.
+#[tokio::test]
+async fn test_check_unsubmitted_jobs_records_submitting_history() {
+    let db = setup_test_db().await;
+
+    insert_job(&db, 77, "ozstar", "b", "app", "{}").await;
+    insert_job_history_at(&db, 77, 10, "created", old_timestamp()).await;
+
+    let (cluster, mut rx) = make_online_cluster(&db).await;
+
+    cluster.check_unsubmitted_jobs().await;
+    cluster.wait_for_queue_drain(true).await;
+
+    let submit_msgs = drain_messages_with_id(&mut rx, SUBMIT_JOB);
+    assert_eq!(submit_msgs.len(), 1, "Expected exactly one SUBMIT_JOB");
+
+    let latest = job_history::Entity::find()
+        .filter(job_history::Column::JobId.eq(77i64))
+        .order_by_desc(job_history::Column::Timestamp)
+        .order_by_desc(job_history::Column::Id)
+        .one(&db)
+        .await
+        .unwrap()
+        .expect("expected a history row");
+    assert_eq!(
+        latest.state, 20,
+        "Newest history state should be Submitting"
+    );
+    assert_eq!(latest.what, "system");
+    assert_eq!(latest.details, "Job submitting");
+
     cluster.stop();
 }

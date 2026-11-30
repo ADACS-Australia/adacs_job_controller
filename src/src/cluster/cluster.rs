@@ -20,7 +20,7 @@ use crate::config::settings::{
 use crate::protocol::constants::{
     CANCEL_JOB, DELETE_JOB, FILE_CHUNK, FILE_DETAILS, FILE_ERROR, FILE_LIST, FILE_LIST_ERROR,
     FILE_UPLOAD_COMPLETE, FILE_UPLOAD_ERROR, JOB_COMPLETION_SOURCE, PAUSE_FILE_CHUNK_STREAM,
-    SERVER_READY, SUBMIT_JOB, UPDATE_JOB,
+    SERVER_READY, SUBMIT_JOB, SYSTEM_SOURCE, UPDATE_JOB,
 };
 use crate::protocol::message::Message;
 use crate::protocol::types::{ClusterRole, FileInfo, FileListState, JobStatus, Priority};
@@ -1116,6 +1116,7 @@ impl Cluster {
             SUBMIT_JOB,
             "Resubmitting",
             true,
+            true,
         )
         .await;
     }
@@ -1125,6 +1126,7 @@ impl Cluster {
             &[JobStatus::Cancelling as i32],
             CANCEL_JOB,
             "Recancelling",
+            false,
             false,
         )
         .await;
@@ -1136,6 +1138,7 @@ impl Cluster {
             DELETE_JOB,
             "Redeleting",
             false,
+            false,
         )
         .await;
     }
@@ -1146,9 +1149,12 @@ impl Cluster {
         message_id: u32,
         log_label: &'static str,
         push_bundle_and_params: bool,
+        mark_submitting: bool,
     ) {
         use crate::db::entities::{job, job_history};
-        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+        use sea_orm::{
+            ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
+        };
         use std::collections::HashMap;
 
         if !self.is_online() {
@@ -1227,6 +1233,24 @@ impl Cluster {
                 if push_bundle_and_params {
                     msg.push_string(&j.bundle);
                     msg.push_string(&j.parameters);
+                }
+                if mark_submitting && h.state == JobStatus::Pending as i32 {
+                    let record = job_history::ActiveModel {
+                        job_id: Set(j.id),
+                        timestamp: Set(chrono::Utc::now().naive_utc()),
+                        what: Set(SYSTEM_SOURCE.to_string()),
+                        state: Set(JobStatus::Submitting as i32),
+                        details: Set("Job submitting".to_string()),
+                        ..Default::default()
+                    };
+                    if let Err(e) = record.insert(db).await {
+                        tracing::warn!(
+                            "Cluster[{}]: Failed to insert 'Submitting' history for job {}: {}",
+                            self.name(),
+                            j.id,
+                            e
+                        );
+                    }
                 }
                 self.send_message_internal(msg).await;
             }
