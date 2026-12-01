@@ -1213,6 +1213,84 @@ async fn test_handle_new_connection_ltk_rate_limiting_sleep() {
     );
 }
 
+/// Verifies that an LTK connection which becomes a duplicate during the rate-limit
+/// sleep is rejected instead of overwriting the live connection.
+///
+/// # Setup
+/// Register a first LTK connection, then clear its live sender so the next handshake
+/// passes the pre-sleep duplicate check. Set `LTK_CONNECTION_TIMEOUT_MS=200`.
+///
+/// # Act
+/// Start a second LTK handshake, mark the cluster online during its sleep, then await it.
+///
+/// # Assert
+/// The second call returns `None`, the first connection remains registered, and the
+/// second connection is not registered.
+#[tokio::test]
+async fn test_handle_new_connection_ltk_duplicate_during_sleep_rejected() {
+    let _guard = LTK_TIMEOUT_TEST_LOCK.lock().await;
+
+    let previous = std::env::var("LTK_CONNECTION_TIMEOUT_MS").ok();
+    unsafe {
+        std::env::set_var("LTK_CONNECTION_TIMEOUT_MS", "0");
+    }
+
+    let mgr = make_ltk_manager().await;
+
+    // First LTK connection registers normally (no sleep).
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let first = mgr.handle_new_connection(1, tx, "super-secret-ltk").await;
+    assert!(first.is_some(), "first LTK connection should authenticate");
+
+    let cluster = mgr.get_cluster_by_name(LTK_CLUSTER).unwrap();
+    assert!(cluster.is_online());
+
+    // Simulate the live sender dropping so the next handshake passes the pre-sleep check.
+    cluster.set_connection(None).await;
+    assert!(!cluster.is_online());
+
+    // Second handshake sleeps; mark the cluster online during that window.
+    unsafe {
+        std::env::set_var("LTK_CONNECTION_TIMEOUT_MS", "200");
+    }
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mgr_for_task = Arc::clone(&mgr);
+    let handle = tokio::spawn(async move {
+        mgr_for_task
+            .handle_new_connection(2, tx, "super-secret-ltk")
+            .await
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let (live_tx, _live_rx) = tokio::sync::mpsc::unbounded_channel();
+    cluster.set_connection(Some(live_tx)).await;
+
+    let result = handle.await.unwrap();
+
+    match previous {
+        Some(value) => unsafe {
+            std::env::set_var("LTK_CONNECTION_TIMEOUT_MS", value);
+        },
+        None => unsafe {
+            std::env::remove_var("LTK_CONNECTION_TIMEOUT_MS");
+        },
+    }
+
+    assert!(
+        result.is_none(),
+        "LTK connection that became a duplicate during the sleep should be rejected"
+    );
+    assert!(
+        mgr.get_cluster_by_connection(1).is_some(),
+        "pre-existing connection should remain registered"
+    );
+    assert!(
+        mgr.get_cluster_by_connection(2).is_none(),
+        "rejected connection should not be registered"
+    );
+    assert!(cluster.is_online(), "live connection should remain online");
+}
+
 // ===========================================================================
 // Application shutdown (task-6) — bounded, idempotent, dedicated-admission
 // rejection, manager-side drain, and map-baseline assertions.

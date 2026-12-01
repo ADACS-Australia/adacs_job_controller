@@ -869,6 +869,17 @@ impl ClusterManagerTrait for ClusterManager {
                 let timeout = crate::config::settings::ltk_connection_timeout_ms();
                 if timeout > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(u64::from(timeout))).await;
+
+                    // Re-check after the delay: another handshake may have brought the
+                    // cluster online while this one was sleeping.
+                    if cluster.is_online() {
+                        tracing::warn!(
+                            "Security: Duplicate LTK connection attempt for cluster {} (conn_id={})",
+                            cluster_name,
+                            conn_id
+                        );
+                        return None;
+                    }
                 }
 
                 // Authenticate LTK cluster
