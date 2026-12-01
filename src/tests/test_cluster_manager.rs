@@ -946,6 +946,70 @@ async fn test_remove_connection_file_upload_cleanup() {
     assert!(mgr.get_file_upload("ul-cleanup").is_none());
 }
 
+/// Verifies that an incomplete file upload is marked errored when its WebSocket connection drops.
+///
+/// # Setup
+/// Create an in-memory `SQLite` database and UUID table, instantiate `ClusterManager` with three configs, create a file upload session, and connect it with ID 81.
+///
+/// # Act
+/// Call `remove_connection(81, true)` before the upload completes.
+///
+/// # Assert
+/// The upload state reports an error and ready data naming the WebSocket close, and the map entry is removed.
+#[tokio::test]
+async fn test_remove_connection_marks_incomplete_file_upload_errored() {
+    let db = make_db().await;
+    let mgr = make_manager_with_three_clusters(&db).await;
+
+    let result = connect_file_upload(&mgr, "ul-drop", 81).await;
+    assert_eq!(result.as_ref().unwrap().name(), CLUSTER1);
+
+    let state = mgr
+        .get_file_upload("ul-drop")
+        .expect("upload session should exist");
+
+    mgr.remove_connection(81, true).await;
+
+    assert!(state.error.load(Ordering::Acquire));
+    assert!(state.data_ready.load(Ordering::Acquire));
+    let details = state.error_details.lock().await.clone();
+    assert!(
+        details.contains("WebSocket connection closed"),
+        "unexpected error details: {details}"
+    );
+    assert!(mgr.get_file_upload("ul-drop").is_none());
+}
+
+/// Verifies that a completed file upload is not marked errored by a late WebSocket close.
+///
+/// # Setup
+/// Create an in-memory `SQLite` database and UUID table, instantiate `ClusterManager` with three configs, create a file upload session, connect it with ID 82, and mark it complete.
+///
+/// # Act
+/// Call `remove_connection(82, true)`.
+///
+/// # Assert
+/// The upload state stays error-free and the map entry is removed.
+#[tokio::test]
+async fn test_remove_connection_does_not_mark_completed_file_upload_errored() {
+    let db = make_db().await;
+    let mgr = make_manager_with_three_clusters(&db).await;
+
+    let result = connect_file_upload(&mgr, "ul-complete", 82).await;
+    assert_eq!(result.as_ref().unwrap().name(), CLUSTER1);
+
+    let state = mgr
+        .get_file_upload("ul-complete")
+        .expect("upload session should exist");
+    state.complete.store(true, Ordering::Release);
+
+    mgr.remove_connection(82, true).await;
+
+    assert!(!state.error.load(Ordering::Acquire));
+    assert!(!state.data_ready.load(Ordering::Acquire));
+    assert!(mgr.get_file_upload("ul-complete").is_none());
+}
+
 // ---------------------------------------------------------------------------
 // Ping/pong health monitoring tests
 // ---------------------------------------------------------------------------

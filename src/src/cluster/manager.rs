@@ -1001,6 +1001,18 @@ impl ClusterManagerTrait for ClusterManager {
             if role == ClusterRole::FileUpload
                 && let Some(uuid) = cluster.uuid()
             {
+                // Wake the HTTP upload handler if the WebSocket drops before
+                // the upload completes, instead of letting it block until the
+                // client timeout. A completed upload is left untouched.
+                if let Some(state) = self.get_file_upload(uuid)
+                    && !state.complete.load(Ordering::Acquire)
+                {
+                    *state.error_details.lock().await =
+                        "Upload failed: WebSocket connection closed".to_string();
+                    state.error.store(true, Ordering::Release);
+                    state.data_ready.store(true, Ordering::Release);
+                    state.data_notify.notify_one();
+                }
                 self.remove_file_upload(uuid);
             }
         }
