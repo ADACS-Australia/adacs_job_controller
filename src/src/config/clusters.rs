@@ -53,6 +53,7 @@ fn default_connection_type() -> String {
 /// - A cluster has an empty `ltk`
 /// - Two or more clusters share the same non-empty `ltk`
 /// - An SSH/Kerberos cluster has an empty `host` or `path`
+/// - An SSH cluster, or a Kerberos cluster without `kerberos_principal`, has an empty `username`
 pub fn load_cluster_configs(path: &Path) -> anyhow::Result<Vec<ClusterConfig>> {
     let configs: Vec<ClusterConfig> = super::load_json_file!(
         path,
@@ -100,6 +101,16 @@ pub fn load_cluster_configs(path: &Path) -> anyhow::Result<Vec<ClusterConfig>> {
             if config.path.is_empty() {
                 anyhow::bail!(
                     "cluster config entry #{} ('{}') has empty 'path'",
+                    i + 1,
+                    config.name
+                );
+            }
+            let username_required = config.connection_type == CONNECTION_TYPE_SSH
+                || (config.connection_type == CONNECTION_TYPE_KERBEROS
+                    && config.kerberos_principal.is_empty());
+            if username_required && config.username.is_empty() {
+                anyhow::bail!(
+                    "cluster config entry #{} ('{}') has empty 'username'",
                     i + 1,
                     config.name
                 );
@@ -321,6 +332,103 @@ mod tests {
             err.to_string().contains("empty 'path'"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_load_cluster_configs_rejects_empty_username_for_ssh() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("clusters.json");
+        std::fs::write(
+            &config_path,
+            r#"[{
+                "name": "ssh-cluster",
+                "host": "cluster.example.com",
+                "username": "",
+                "path": "/path/to/client"
+            }]"#,
+        )
+        .unwrap();
+
+        let err = load_cluster_configs(&config_path).unwrap_err();
+        assert!(
+            err.to_string().contains("empty 'username'"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_load_cluster_configs_rejects_empty_username_for_kerberos_without_principal() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("clusters.json");
+        std::fs::write(
+            &config_path,
+            r#"[{
+                "name": "kerberos-cluster",
+                "host": "cluster.example.com",
+                "username": "",
+                "path": "/path/to/client",
+                "connection_type": "kerberos",
+                "keytab": "/etc/krb5.keytab"
+            }]"#,
+        )
+        .unwrap();
+
+        let err = load_cluster_configs(&config_path).unwrap_err();
+        assert!(
+            err.to_string().contains("empty 'username'"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_load_cluster_configs_allows_empty_username_for_kerberos_with_principal() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("clusters.json");
+        std::fs::write(
+            &config_path,
+            r#"[{
+                "name": "kerberos-cluster",
+                "host": "cluster.example.com",
+                "username": "",
+                "path": "/path/to/client",
+                "connection_type": "kerberos",
+                "keytab": "/etc/krb5.keytab",
+                "kerberos_principal": "user@EXAMPLE.COM"
+            }]"#,
+        )
+        .unwrap();
+
+        let configs = load_cluster_configs(&config_path).unwrap();
+        assert_eq!(configs.len(), 1);
+    }
+
+    #[test]
+    fn test_load_cluster_configs_allows_empty_username_for_autonomous_clusters() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("clusters.json");
+        std::fs::write(
+            &config_path,
+            r#"[
+                {
+                    "name": "manual-cluster",
+                    "host": "cluster.example.com",
+                    "username": "",
+                    "path": "/path/to/client",
+                    "connection_type": "manual"
+                },
+                {
+                    "name": "ltk-cluster",
+                    "host": "cluster.example.com",
+                    "username": "",
+                    "path": "/path/to/client",
+                    "ltk": "ltk-secret-123"
+                }
+            ]"#,
+        )
+        .unwrap();
+
+        let configs = load_cluster_configs(&config_path).unwrap();
+        assert_eq!(configs.len(), 2);
     }
 
     #[test]
