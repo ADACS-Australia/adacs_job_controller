@@ -28,6 +28,8 @@ pub struct AccessSecret {
 /// - Two or more secrets share the same name
 /// - Two or more secrets share the same value
 pub fn load_access_secrets(path: &Path) -> anyhow::Result<Vec<AccessSecret>> {
+    const MAX_NAME_LEN: usize = 255;
+
     let secrets: Vec<AccessSecret> = super::load_json_file!(
         path,
         "access secrets",
@@ -52,6 +54,15 @@ pub fn load_access_secrets(path: &Path) -> anyhow::Result<Vec<AccessSecret>> {
         }
         if secret.name.is_empty() {
             anyhow::bail!("empty name in access secrets (entry #{})", i + 1);
+        }
+        if secret.name.len() > MAX_NAME_LEN {
+            anyhow::bail!(
+                "name too long for access secret '{}' ({} > {} bytes, entry #{})",
+                secret.name,
+                secret.name.len(),
+                MAX_NAME_LEN,
+                i + 1
+            );
         }
         if !seen_secrets.insert(secret.secret.as_str()) {
             anyhow::bail!(
@@ -201,6 +212,37 @@ mod tests {
         let err = load_access_secrets(&config_path).unwrap_err();
         assert!(
             err.to_string().contains("empty name in access secrets"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_load_access_secrets_name_length() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("access_secrets.json");
+
+        let at_limit = "a".repeat(255);
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"[{{"name": "{at_limit}", "secret": "s1", "applications": ["a"], "clusters": ["c1"]}}]"#
+            ),
+        )
+        .unwrap();
+        let secrets = load_access_secrets(&config_path).unwrap();
+        assert_eq!(secrets[0].name.len(), 255);
+
+        let over_limit = "a".repeat(256);
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"[{{"name": "{over_limit}", "secret": "s1", "applications": ["a"], "clusters": ["c1"]}}]"#
+            ),
+        )
+        .unwrap();
+        let err = load_access_secrets(&config_path).unwrap_err();
+        assert!(
+            err.to_string().contains("name too long for access secret"),
             "unexpected error: {err}"
         );
     }
