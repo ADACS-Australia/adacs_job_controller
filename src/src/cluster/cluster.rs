@@ -1471,6 +1471,10 @@ impl ClusterTrait for Cluster {
         self.queue_size_notify.notify_waiters();
     }
 
+    fn file_download_pause_resume_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.file_download_pause_resume_lock)
+    }
+
     async fn terminate_download_tasks(&self) {
         Self::terminate_download_tasks(self).await;
     }

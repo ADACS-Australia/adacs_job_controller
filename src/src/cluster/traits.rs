@@ -80,6 +80,15 @@ pub trait ClusterTrait: Send + Sync {
     #[allow(dead_code)]
     fn stop(&self);
 
+    /// Per-cluster lock that serializes file-download PAUSE/RESUME decisions
+    /// between the WebSocket chunk handler and the HTTP download stream.
+    /// The default returns a fresh lock so mocks and non-download clusters
+    /// keep working; [`crate::cluster::cluster::Cluster`] returns the shared
+    /// lock handed to dedicated download clusters.
+    fn file_download_pause_resume_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::new(tokio::sync::Mutex::new(()))
+    }
+
     /// Idempotent conclusive termination for retained background tasks.
     /// Dedicated file-download clusters override this to drain scheduler,
     /// prune, and resend handles within the existing five-second close

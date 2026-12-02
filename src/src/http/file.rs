@@ -648,28 +648,38 @@ pub async fn download_file(
                             fd_state_stream.sent_bytes.store(sent, Ordering::Release);
 
                             // Backpressure: when buffer drains below MIN_FILE_BUFFER_SIZE, send RESUME
-                            // to the cluster so it resumes sending chunks. Synchronized via
-                            // compare_exchange to prevent races with the WS-side PAUSE logic.
+                            // to the cluster so it resumes sending chunks. The pause/resume lock
+                            // serializes this decision with the WS-side PAUSE path so RESUME cannot
+                            // be enqueued before a concurrent PAUSE.
                             let received_bytes =
                                 fd_state_stream.received_bytes.load(Ordering::Acquire);
                             if fd_state_stream.client_paused.load(Ordering::Acquire)
                                 && received_bytes.saturating_sub(sent) < min_buffer
-                                && fd_state_stream
-                                    .client_paused
-                                    .compare_exchange(
-                                        true,
-                                        false,
-                                        Ordering::AcqRel,
-                                        Ordering::Relaxed,
-                                    )
-                                    .is_ok()
                             {
-                                let resume_msg = Message::new(
-                                    RESUME_FILE_CHUNK_STREAM,
-                                    Priority::Highest,
-                                    &uuid_for_resume,
-                                );
-                                fd_cluster.send_message(resume_msg).await;
+                                let pause_resume_lock =
+                                    fd_cluster.file_download_pause_resume_lock();
+                                let _pause_resume_lock = pause_resume_lock.lock().await;
+                                let received_bytes =
+                                    fd_state_stream.received_bytes.load(Ordering::Acquire);
+                                if fd_state_stream.client_paused.load(Ordering::Acquire)
+                                    && received_bytes.saturating_sub(sent) < min_buffer
+                                    && fd_state_stream
+                                        .client_paused
+                                        .compare_exchange(
+                                            true,
+                                            false,
+                                            Ordering::AcqRel,
+                                            Ordering::Relaxed,
+                                        )
+                                        .is_ok()
+                                {
+                                    let resume_msg = Message::new(
+                                        RESUME_FILE_CHUNK_STREAM,
+                                        Priority::Highest,
+                                        &uuid_for_resume,
+                                    );
+                                    fd_cluster.send_message(resume_msg).await;
+                                }
                             }
 
                             if sent == file_size {

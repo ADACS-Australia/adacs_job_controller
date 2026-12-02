@@ -1258,7 +1258,10 @@ async fn test_download_file_resumes_after_backpressure() {
     let _ = fd_state.chunk_sender.send(chunk);
 
     // Capturing cluster for create_file_download so we can observe the RESUME.
-    let (dl_cluster, sent) = mock_cluster_capturing("ozstar");
+    let (mut dl_cluster, sent) = mock_cluster_capturing("ozstar");
+    dl_cluster
+        .expect_file_download_pause_resume_lock()
+        .returning(|| Arc::new(tokio::sync::Mutex::new(())));
     let dl_cluster = Arc::new(dl_cluster);
 
     let mut manager = MockClusterManagerTrait::new();
@@ -1321,6 +1324,137 @@ async fn test_download_file_resumes_after_backpressure() {
     );
 
     // client_paused should be cleared after the RESUME.
+    assert!(
+        !fd_state.client_paused.load(Ordering::Relaxed),
+        "client_paused should be reset to false after RESUME"
+    );
+}
+
+/// Regression: the HTTP RESUME decision must be serialized with the WS PAUSE
+/// decision through the shared per-cluster pause/resume lock.
+///
+/// # Setup
+/// Wires a capturing download cluster whose pause/resume lock is held by the
+/// test, and pre-sets `client_paused = true` with a buffered chunk below
+/// `MIN_FILE_BUFFER_SIZE`.
+///
+/// # Act
+/// Starts the download body while the lock is held, then releases it.
+///
+/// # Assert
+/// No `RESUME_FILE_CHUNK_STREAM` is enqueued while the lock is held; exactly
+/// one is enqueued after release.
+#[tokio::test]
+async fn test_download_resume_waits_for_pause_resume_lock() {
+    use adacs_job_controller::config::settings::MIN_FILE_BUFFER_SIZE;
+
+    let db = setup_test_db().await;
+    let uuid = "resume-lock-uuid".to_string();
+    insert_file_download(&db, &uuid, "/file.txt").await;
+
+    let min_buf = *MIN_FILE_BUFFER_SIZE;
+    let chunk = vec![0u8; usize::try_from(min_buf).unwrap()];
+
+    let fd_state = Arc::new(FileDownloadState::new());
+    fd_state.client_paused.store(true, Ordering::Relaxed);
+    fd_state.received_bytes.store(min_buf, Ordering::Relaxed);
+    fd_state.file_size.store(min_buf, Ordering::Relaxed);
+    fd_state.received_data.store(true, Ordering::Relaxed);
+    fd_state.data_ready.store(true, Ordering::Relaxed);
+    let _ = fd_state.chunk_sender.send(chunk);
+
+    let pause_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let pause_lock_for_mock = Arc::clone(&pause_lock);
+
+    let (mut dl_cluster, sent) = mock_cluster_capturing("ozstar");
+    dl_cluster
+        .expect_file_download_pause_resume_lock()
+        .returning(move || Arc::clone(&pause_lock_for_mock));
+    let dl_cluster = Arc::new(dl_cluster);
+
+    let mut manager = MockClusterManagerTrait::new();
+    manager
+        .expect_get_cluster_by_name()
+        .returning(|_| Some(Arc::new(online_cluster("ozstar"))));
+    manager
+        .expect_is_application_shutting_down()
+        .returning(|| false);
+    manager.expect_begin_application_shutdown().returning(|| 0);
+    manager
+        .expect_dedicated_download_clusters()
+        .returning(Vec::new);
+    manager
+        .expect_get_file_download_cleanup_trigger()
+        .returning(|_| None);
+    manager
+        .expect_create_file_download()
+        .returning(move |_, _| {
+            let c = Arc::clone(&dl_cluster);
+            Box::pin(
+                async move { c as Arc<dyn adacs_job_controller::cluster::traits::ClusterTrait> },
+            )
+        });
+    let fd_state_for_manager = Arc::clone(&fd_state);
+    manager
+        .expect_get_file_download()
+        .returning(move |_| Some(Arc::clone(&fd_state_for_manager)));
+
+    let app = make_app(db, manager);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/job/apiv1/file/?fileId={uuid}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Hold the shared lock before driving the body so the stream blocks at the
+    // RESUME decision.
+    let guard = pause_lock.lock().await;
+    let body_task =
+        tokio::spawn(async move { axum::body::to_bytes(resp.into_body(), usize::MAX).await });
+
+    // `sent_bytes` is updated immediately before the RESUME lock acquisition.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while fd_state.sent_bytes.load(Ordering::Acquire) < min_buf {
+        assert!(
+            std::time::Instant::now() <= deadline,
+            "stream never reached the RESUME decision"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    let resume_count = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|m| m.id() == RESUME_FILE_CHUNK_STREAM)
+        .count();
+    assert_eq!(
+        resume_count, 0,
+        "RESUME must not be enqueued while the pause/resume lock is held"
+    );
+
+    drop(guard);
+
+    let body_bytes = body_task.await.unwrap().unwrap();
+    assert_eq!(body_bytes.len() as u64, min_buf);
+
+    let resume_count = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|m| m.id() == RESUME_FILE_CHUNK_STREAM)
+        .count();
+    assert_eq!(
+        resume_count, 1,
+        "Expected exactly one RESUME after releasing the lock"
+    );
     assert!(
         !fd_state.client_paused.load(Ordering::Relaxed),
         "client_paused should be reset to false after RESUME"
