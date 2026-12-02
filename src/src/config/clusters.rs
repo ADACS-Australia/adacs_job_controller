@@ -8,6 +8,8 @@ pub const CONNECTION_TYPE_SSH: &str = "ssh";
 pub const CONNECTION_TYPE_KERBEROS: &str = "kerberos";
 /// Connection type for manually-connected clusters.
 pub const CONNECTION_TYPE_MANUAL: &str = "manual";
+/// Connection type for LTK-authenticated manual connections.
+pub const CONNECTION_TYPE_LTK: &str = "ltk";
 
 /// Connection settings for a single HPC cluster, loaded from `clusters.json`.
 #[derive(Debug, Clone, Deserialize)]
@@ -50,6 +52,7 @@ fn default_connection_type() -> String {
 /// - The JSON is invalid
 /// - A cluster has an empty `name`
 /// - Two or more clusters share the same name
+/// - A cluster has an unrecognized `connection_type`
 /// - A cluster has an empty `ltk`
 /// - Two or more clusters share the same non-empty `ltk`
 /// - An SSH/Kerberos cluster has an empty `host` or `path`
@@ -71,6 +74,22 @@ pub fn load_cluster_configs(path: &Path) -> anyhow::Result<Vec<ClusterConfig>> {
                 config.name,
                 i + 1
             );
+        }
+        match config.connection_type.as_str() {
+            CONNECTION_TYPE_SSH
+            | CONNECTION_TYPE_KERBEROS
+            | CONNECTION_TYPE_MANUAL
+            | CONNECTION_TYPE_LTK => {}
+            other => anyhow::bail!(
+                "cluster config entry #{} ('{}') has invalid 'connection_type' '{}' (expected one of: {}, {}, {}, {})",
+                i + 1,
+                config.name,
+                other,
+                CONNECTION_TYPE_SSH,
+                CONNECTION_TYPE_KERBEROS,
+                CONNECTION_TYPE_MANUAL,
+                CONNECTION_TYPE_LTK
+            ),
         }
         if let Some(ltk) = config.ltk.as_deref()
             && ltk.is_empty()
@@ -350,6 +369,61 @@ mod tests {
 
         let configs = load_cluster_configs(&config_path).unwrap();
         assert_eq!(configs.len(), 2);
+    }
+
+    #[test]
+    fn test_load_cluster_configs_accepts_documented_connection_types() {
+        for connection_type in [
+            CONNECTION_TYPE_SSH,
+            CONNECTION_TYPE_KERBEROS,
+            CONNECTION_TYPE_MANUAL,
+            CONNECTION_TYPE_LTK,
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config_path = tmp.path().join("clusters.json");
+            std::fs::write(
+                &config_path,
+                format!(
+                    r#"[{{
+                        "name": "cluster",
+                        "host": "cluster.example.com",
+                        "username": "jobclient",
+                        "path": "/path/to/client",
+                        "connection_type": "{connection_type}",
+                        "ltk": "ltk-secret-123"
+                    }}]"#
+                ),
+            )
+            .unwrap();
+
+            let configs = load_cluster_configs(&config_path).unwrap();
+            assert_eq!(configs.len(), 1);
+            assert_eq!(configs[0].connection_type, connection_type);
+        }
+    }
+
+    #[test]
+    fn test_load_cluster_configs_rejects_unknown_connection_type() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("clusters.json");
+        std::fs::write(
+            &config_path,
+            r#"[{
+                "name": "typo-cluster",
+                "host": "cluster.example.com",
+                "username": "jobclient",
+                "path": "/path/to/client",
+                "connection_type": "kerbros"
+            }]"#,
+        )
+        .unwrap();
+
+        let err = load_cluster_configs(&config_path).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid 'connection_type' 'kerbros'"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
