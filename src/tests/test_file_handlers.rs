@@ -1762,6 +1762,101 @@ async fn test_list_files_ws_response_populates_result() {
     assert_eq!(files[0]["path"].as_str().unwrap(), "/output/result.txt");
 }
 
+/// Regression test: dropping the in-flight `list_files` request future while it
+/// is awaiting the cluster response must remove its `file_list_map` entry.
+///
+/// # Setup
+/// Inserts a Running job (no cache). Wires a cluster whose `send_message` never
+/// responds, so the handler stays blocked on `wait_until_data_ready`.
+///
+/// # Act
+/// Spawns the PATCH /job/apiv1/file/ request, waits until the map entry appears,
+/// then aborts the task to simulate a client disconnect / cancellation.
+///
+/// # Assert
+/// The `file_list_map` no longer contains the cancelled request's entry.
+#[tokio::test]
+async fn test_list_files_cancelled_request_removes_file_list_map_entry() {
+    let db = setup_test_db().await;
+    let job_id = insert_test_job(&db, "ozstar", "b", "testapp").await;
+    insert_job_history(&db, job_id, JobStatus::Running as i32, "system").await;
+
+    let file_list_map: Arc<dashmap::DashMap<String, Arc<tokio::sync::Mutex<FileListState>>>> =
+        Arc::new(dashmap::DashMap::new());
+
+    let mut cluster = MockClusterTrait::new();
+    cluster.expect_name().returning(|| "ozstar".to_string());
+    cluster.expect_is_online().returning(|| true);
+    cluster.expect_role().returning(|| ClusterRole::Master);
+    cluster
+        .expect_role_string()
+        .returning(|| "master".to_string());
+    cluster
+        .expect_cluster_details()
+        .returning(|| test_cluster_config("ozstar"));
+    // Never populate the FileListState: the handler remains awaiting.
+    cluster
+        .expect_send_message()
+        .returning(|_| Box::pin(async {}));
+    let cluster = Arc::new(cluster);
+
+    let mut manager = MockClusterManagerTrait::new();
+    let c = Arc::clone(&cluster);
+    manager
+        .expect_get_cluster_by_name()
+        .returning(move |_| Some(c.clone()));
+    manager
+        .expect_is_application_shutting_down()
+        .returning(|| false);
+
+    let state = adacs_job_controller::app::AppState {
+        db: db.clone(),
+        cluster_manager: Arc::new(manager),
+        file_list_map: Arc::clone(&file_list_map),
+        jwt_secrets: std::sync::Arc::new(test_jwt_secrets()),
+        client_timeout_seconds: Some(30),
+    };
+
+    let app = create_router(state);
+    let token = encode_test_jwt(&serde_json::json!({"userId": 1}));
+
+    let request = Request::builder()
+        .method("PATCH")
+        .uri("/job/apiv1/file/")
+        .header(CONTENT_TYPE_HEADER, common::JSON_CONTENT_TYPE)
+        .header("authorization", &token)
+        .body(Body::from(
+            serde_json::json!({
+                "jobId": job_id,
+                "path": "",
+                "recursive": true
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+    let handle = tokio::spawn(async move { app.oneshot(request).await });
+
+    // Wait until the handler has registered its in-flight session.
+    let start = std::time::Instant::now();
+    while file_list_map.is_empty() {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "file-list request did not register a map entry"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Cancel the request mid-await, as a dropped HTTP future would.
+    handle.abort();
+    let _ = handle.await;
+
+    assert!(
+        file_list_map.is_empty(),
+        "cancelled file-list request must remove its file_list_map entry"
+    );
+}
+
 /// Tests that a root recursive listing of a completed job populates the `file_list_cache`
 /// with the files returned by the cluster.
 ///

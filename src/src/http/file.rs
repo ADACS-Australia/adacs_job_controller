@@ -7,6 +7,7 @@ use axum::Json;
 use axum::body::Body;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
+use dashmap::DashMap;
 use futures_util::StreamExt;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, TransactionTrait,
@@ -1232,6 +1233,21 @@ fn get_online_cluster(
     Ok(cluster)
 }
 
+/// RAII guard that removes an in-flight `file_list_map` entry on `Drop`.
+///
+/// Covers every exit path from `request_file_list`, including a request future
+/// that is dropped (client disconnect) while awaiting the cluster response.
+struct FileListMapGuard {
+    file_list_map: Arc<DashMap<String, Arc<tokio::sync::Mutex<FileListState>>>>,
+    uuid: String,
+}
+
+impl Drop for FileListMapGuard {
+    fn drop(&mut self) {
+        self.file_list_map.remove(&self.uuid);
+    }
+}
+
 /// Request a file list from a cluster over WebSocket and wait for the result.
 ///
 /// Registers a fresh [`FileListState`] session, sends the `FILE_LIST` message,
@@ -1256,6 +1272,10 @@ async fn request_file_list(
     state
         .file_list_map
         .insert(uuid.clone(), Arc::clone(&fl_state));
+    let _map_guard = FileListMapGuard {
+        file_list_map: Arc::clone(&state.file_list_map),
+        uuid: uuid.clone(),
+    };
 
     let mut msg = Message::new(FILE_LIST, Priority::Highest, &uuid);
     msg.push_uint(job_id_u32);
@@ -1283,7 +1303,6 @@ async fn request_file_list(
     if locked.error {
         let details = locked.error_details.clone();
         drop(locked);
-        state.file_list_map.remove(&uuid);
         return Err((StatusCode::BAD_REQUEST, details));
     }
 
@@ -1291,7 +1310,6 @@ async fn request_file_list(
     let truncated = locked.truncated;
     drop(locked);
 
-    state.file_list_map.remove(&uuid);
     Ok((files, truncated))
 }
 
