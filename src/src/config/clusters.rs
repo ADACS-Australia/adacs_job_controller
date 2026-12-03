@@ -9,6 +9,9 @@ pub const CONNECTION_TYPE_KERBEROS: &str = "kerberos";
 /// Connection type for manually-connected clusters.
 pub const CONNECTION_TYPE_MANUAL: &str = "manual";
 
+/// Maximum length of a cluster `name`, matching the `varchar(255)` columns.
+const MAX_CLUSTER_NAME_LEN: usize = 255;
+
 /// Connection settings for a single HPC cluster, loaded from `clusters.json`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ClusterConfig {
@@ -49,6 +52,7 @@ fn default_connection_type() -> String {
 /// - The file cannot be read
 /// - The JSON is invalid
 /// - A cluster has an empty `name`
+/// - A cluster has a `name` longer than 255 bytes
 /// - Two or more clusters share the same name
 /// - A cluster has an empty `ltk`
 /// - Two or more clusters share the same non-empty `ltk`
@@ -64,6 +68,14 @@ pub fn load_cluster_configs(path: &Path) -> anyhow::Result<Vec<ClusterConfig>> {
     for (i, config) in configs.iter().enumerate() {
         if config.name.is_empty() {
             anyhow::bail!("cluster config entry #{} has empty 'name'", i + 1);
+        }
+        if config.name.len() > MAX_CLUSTER_NAME_LEN {
+            anyhow::bail!(
+                "cluster name '{}' in cluster config (entry #{}) exceeds {} bytes",
+                config.name,
+                i + 1,
+                MAX_CLUSTER_NAME_LEN
+            );
         }
         if !seen.insert(config.name.as_str()) {
             anyhow::bail!(
@@ -220,6 +232,48 @@ mod tests {
         let err = load_cluster_configs(&config_path).unwrap_err();
         assert!(
             err.to_string().contains("empty 'name'"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_load_cluster_configs_accepts_max_length_name() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("clusters.json");
+        let name = "a".repeat(MAX_CLUSTER_NAME_LEN);
+        let json = format!(
+            r#"[{{
+                "name": "{name}",
+                "host": "cluster.example.com",
+                "username": "jobclient",
+                "path": "/path/to/client"
+            }}]"#
+        );
+        std::fs::write(&config_path, json).unwrap();
+
+        let configs = load_cluster_configs(&config_path).unwrap();
+        assert_eq!(configs.len(), 1);
+        assert_eq!(configs[0].name.len(), MAX_CLUSTER_NAME_LEN);
+    }
+
+    #[test]
+    fn test_load_cluster_configs_rejects_over_length_name() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("clusters.json");
+        let name = "a".repeat(MAX_CLUSTER_NAME_LEN + 1);
+        let json = format!(
+            r#"[{{
+                "name": "{name}",
+                "host": "cluster.example.com",
+                "username": "jobclient",
+                "path": "/path/to/client"
+            }}]"#
+        );
+        std::fs::write(&config_path, json).unwrap();
+
+        let err = load_cluster_configs(&config_path).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds 255 bytes"),
             "unexpected error: {err}"
         );
     }
