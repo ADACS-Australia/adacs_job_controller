@@ -127,12 +127,15 @@ pub async fn run() -> anyhow::Result<()> {
     tokio::try_join!(
         async {
             tracing::debug!("HTTP server task started");
-            axum::serve(http_listener, http_router)
-                .with_graceful_shutdown(build_application_shutdown_future(Arc::clone(
-                    &shutdown_manager,
-                )))
-                .await
-                .map_err(anyhow::Error::from)
+            axum::serve(
+                http_listener,
+                http_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(build_application_shutdown_future(Arc::clone(
+                &shutdown_manager,
+            )))
+            .await
+            .map_err(anyhow::Error::from)
         },
         async {
             tracing::debug!("WebSocket server task started");
