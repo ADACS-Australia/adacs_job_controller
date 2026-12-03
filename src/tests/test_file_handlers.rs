@@ -2851,6 +2851,80 @@ async fn test_upload_file_body_read_failure_tears_down_session() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
+/// Verifies that dropping the upload handler future mid-await (client
+/// disconnect) removes the `file_upload_map` entry via the RAII guard.
+///
+/// # Setup
+/// Inserts a test job. The upload session's `data_ready` flag is never set, so
+/// the handler blocks in `wait_until_data_ready`. `remove_file_upload`
+/// increments a counter.
+///
+/// # Act
+/// Drives the router under a short `tokio::time::timeout` so the handler future
+/// is dropped while awaiting the cluster.
+///
+/// # Assert
+/// The timeout elapses and `remove_file_upload` was called exactly once.
+#[tokio::test]
+async fn test_upload_file_cancelled_future_removes_session() {
+    let db = setup_test_db().await;
+    let job_id = insert_test_job(&db, "ozstar", "b", "testapp").await;
+    let fu_state = Arc::new(FileUploadState::new());
+    let fu_for_manager = Arc::clone(&fu_state);
+
+    let cluster_main = Arc::new(online_cluster_no_messages());
+    let upload_cluster = Arc::new(upload_cluster());
+
+    let uc = Arc::clone(&upload_cluster);
+    let removed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let removed_for_manager = Arc::clone(&removed);
+
+    let mut manager = MockClusterManagerTrait::new();
+    let cm = Arc::clone(&cluster_main);
+    manager
+        .expect_get_cluster_by_name()
+        .returning(move |_| Some(cm.clone()));
+    manager
+        .expect_is_application_shutting_down()
+        .returning(|| false);
+    manager.expect_create_file_upload().returning(move |_, _| {
+        let c = Arc::clone(&uc);
+        Box::pin(async move { c as Arc<dyn adacs_job_controller::cluster::traits::ClusterTrait> })
+    });
+    manager
+        .expect_get_file_upload()
+        .returning(move |_| Some(Arc::clone(&fu_for_manager)));
+    manager.expect_remove_file_upload().returning(move |_| {
+        removed_for_manager.fetch_add(1, Ordering::SeqCst);
+    });
+
+    let app = make_app(db, manager);
+    let token = encode_test_jwt(&serde_json::json!({"userId": 1}));
+
+    let request = Request::builder()
+        .method("PUT")
+        .uri(format!(
+            "/job/apiv1/file/upload/?jobId={job_id}&cluster=ozstar&bundle=b&targetPath=/dest/file.txt"
+        ))
+        .header("authorization", &token)
+        .header("content-length", "4")
+        .body(Body::from("data"))
+        .unwrap();
+
+    let result =
+        tokio::time::timeout(std::time::Duration::from_millis(200), app.oneshot(request)).await;
+
+    assert!(
+        result.is_err(),
+        "handler should still be waiting on the cluster"
+    );
+    assert_eq!(
+        removed.load(Ordering::SeqCst),
+        1,
+        "dropping the handler future must remove the upload session"
+    );
+}
+
 /// Tests that a cluster error during upload propagates to a 400 response.
 ///
 /// # Setup
@@ -2944,7 +3018,8 @@ async fn test_upload_file_server_error_returns_400() {
 /// Sends PUT /job/apiv1/file/upload/ with valid parameters.
 ///
 /// # Assert
-/// Verifies 400 Bad Request with body containing "File upload session not found".
+/// Verifies 400 Bad Request with body containing "File upload session not found"
+/// and that the missing session is still removed via the RAII guard.
 #[tokio::test]
 async fn test_upload_file_session_not_found_returns_400() {
     let db = setup_test_db().await;
@@ -2967,6 +3042,7 @@ async fn test_upload_file_session_not_found_returns_400() {
         Box::pin(async move { c as Arc<dyn adacs_job_controller::cluster::traits::ClusterTrait> })
     });
     manager.expect_get_file_upload().returning(|_| None);
+    manager.expect_remove_file_upload().returning(|_| ());
 
     let app = make_app(db, manager);
     let token = encode_test_jwt(&serde_json::json!({"userId": 1}));

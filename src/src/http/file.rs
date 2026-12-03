@@ -15,6 +15,7 @@ use sea_orm::{
 use crate::app::AppState;
 use crate::cluster::file_download::{DownloadCleanupTrigger, DownloadShutdownReason};
 use crate::cluster::file_upload::FileUploadState;
+use crate::cluster::traits::ClusterManagerTrait;
 use crate::config::settings;
 use crate::db::entities::{file_download, file_list_cache, job, job_history};
 use crate::http::auth::{AuthResult, auth_user_id, get_applications};
@@ -788,6 +789,35 @@ async fn check_upload_error(fu_state: &FileUploadState) -> Result<(), (StatusCod
     Ok(())
 }
 
+/// RAII guard that removes a dedicated upload session from `file_upload_map`
+/// when dropped.
+///
+/// The upload handler registers a session and only removes it on explicit
+/// success/error paths. If the handler future is dropped mid-await (for
+/// example, a client disconnect), those paths never run and the map entry plus
+/// the dedicated cluster's background tasks leak. `remove_file_upload` is
+/// synchronous and idempotent, so keeping the guard armed on every path is
+/// safe: the explicit removals become no-ops when the guard later runs.
+struct FileUploadSessionGuard {
+    cluster_manager: Arc<dyn ClusterManagerTrait>,
+    uuid: String,
+}
+
+impl FileUploadSessionGuard {
+    fn new(cluster_manager: Arc<dyn ClusterManagerTrait>, uuid: String) -> Self {
+        Self {
+            cluster_manager,
+            uuid,
+        }
+    }
+}
+
+impl Drop for FileUploadSessionGuard {
+    fn drop(&mut self) {
+        self.cluster_manager.remove_file_upload(&self.uuid);
+    }
+}
+
 /// Handle a file upload to a remote cluster.
 ///
 /// # Errors
@@ -870,6 +900,12 @@ pub async fn upload_file(
         .cluster_manager
         .create_file_upload(&cluster, &uuid)
         .await;
+
+    // Cancellation-safe cleanup: if this future is dropped before an explicit
+    // removal runs, the guard still removes the `file_upload_map` entry and
+    // stops the dedicated cluster's tasks.
+    let _upload_session_guard =
+        FileUploadSessionGuard::new(Arc::clone(&state.cluster_manager), uuid.clone());
 
     tracing::trace!("HTTP: Sending UPLOAD_FILE message to cluster");
     let mut msg = Message::new(UPLOAD_FILE, Priority::Highest, &uuid);
